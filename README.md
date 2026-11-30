@@ -82,7 +82,7 @@ brew tap yongvae/tap        # newer Homebrew no longer taps third-party taps on 
 brew install yongvae/tap/agentstory
 ```
 
-Verified on macOS (Apple silicon) with Homebrew 7. Since Homebrew 7.0.13 a third-party tap must be added with `brew tap` before install or upgrade: installs in seconds from a prebuilt archive, `brew test` passes.
+Verified on macOS (Apple silicon) with Homebrew 7. On recent Homebrew 7 releases a third-party tap must be added with `brew tap` before install or upgrade: installs in seconds from a prebuilt archive, `brew test` passes.
 
 Installs two commands: `agentstory` and the short alias `ags`. Prebuilt archives for macOS (Apple silicon, Intel) and Linux (x86_64, arm64) are on the [releases page](https://github.com/yongvae/agentstory/releases).
 

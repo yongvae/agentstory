@@ -153,7 +153,7 @@ brew tap yongvae/tap        # 新版 Homebrew 不再在 install 时自动添加�
 brew install yongvae/tap/agentstory
 ```
 
-已在 macOS（Apple 芯片）、Homebrew 7 上实际安装验证。Homebrew 7.0.13 起，第三方 tap 要先 `brew tap` 才能 install 或 upgrade；直接下载预编译包，几秒装好，`brew test` 通过。
+已在 macOS（Apple 芯片）、Homebrew 7 上实际安装验证。较新的 Homebrew 7 要先 `brew tap` 添加第三方 tap，才能 install 或 upgrade。装好后直接下载预编译包，几秒装好，`brew test` 通过。
 
 会装上两个命令：`agentstory` 和短别名 `ags`。macOS（Apple 芯片、Intel）和 Linux（x86_64、arm64）的预编译包在 [Releases 页面](https://github.com/yongvae/agentstory/releases)。
 
