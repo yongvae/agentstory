@@ -78,10 +78,11 @@ Inside a space, `ags search` returns curated notes (memory, wiki, mistakes, jour
 ## Install
 
 ```sh
+brew tap yongvae/tap        # newer Homebrew no longer taps third-party taps on install
 brew install yongvae/tap/agentstory
 ```
 
-Verified on macOS (Apple silicon) with Homebrew 7: installs in seconds from a prebuilt archive, `brew test` passes.
+Verified on macOS (Apple silicon) with Homebrew 7. Since Homebrew 7.0.13 a third-party tap must be added with `brew tap` before install or upgrade: installs in seconds from a prebuilt archive, `brew test` passes.
 
 Installs two commands: `agentstory` and the short alias `ags`. Prebuilt archives for macOS (Apple silicon, Intel) and Linux (x86_64, arm64) are on the [releases page](https://github.com/yongvae/agentstory/releases).
 
@@ -110,6 +111,7 @@ Every query refreshes the index incrementally first (a stat per file; ~0.2 s on 
 The agent installs the binary and copies [`skills/agentstory/`](skills/agentstory/SKILL.md) into its skills directory. To do it by hand:
 
 ```sh
+brew tap yongvae/tap        # newer Homebrew no longer taps third-party taps on install
 brew install yongvae/tap/agentstory
 git clone --depth 1 https://github.com/yongvae/agentstory /tmp/agentstory
 cp -r /tmp/agentstory/skills/agentstory ~/.claude/skills/    # Claude Code

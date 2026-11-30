@@ -16,6 +16,7 @@ ags --version || agentstory --version
 If neither exists, install it (macOS / Linux):
 
 ```sh
+brew tap yongvae/tap        # newer Homebrew no longer taps third-party taps on install
 brew install yongvae/tap/agentstory
 ```
 

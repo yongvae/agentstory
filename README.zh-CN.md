@@ -149,10 +149,11 @@ wiki/  mistakes/  journal/
 ## 安装
 
 ```sh
+brew tap yongvae/tap        # 新版 Homebrew 不再在 install 时自动添加第三方 tap
 brew install yongvae/tap/agentstory
 ```
 
-已在 macOS（Apple 芯片）、Homebrew 7 上实际安装验证：直接下载预编译包，几秒装好，`brew test` 通过。
+已在 macOS（Apple 芯片）、Homebrew 7 上实际安装验证。Homebrew 7.0.13 起，第三方 tap 要先 `brew tap` 才能 install 或 upgrade；直接下载预编译包，几秒装好，`brew test` 通过。
 
 会装上两个命令：`agentstory` 和短别名 `ags`。macOS（Apple 芯片、Intel）和 Linux（x86_64、arm64）的预编译包在 [Releases 页面](https://github.com/yongvae/agentstory/releases)。
 
@@ -163,6 +164,7 @@ brew install yongvae/tap/agentstory
 Agent 会装好程序，并把仓库里的 [`skills/agentstory/`](skills/agentstory/SKILL.md) 复制进自己的 skills 目录。不用单独建索引，第一次运行任何命令都会自动建。这个 skill 告诉 Agent 什么时候该先搜、怎么读命中的那段对话、接手别人的会话前先看交接单。手动安装：
 
 ```sh
+brew tap yongvae/tap        # 新版 Homebrew 不再在 install 时自动添加第三方 tap
 brew install yongvae/tap/agentstory
 git clone --depth 1 https://github.com/yongvae/agentstory /tmp/agentstory
 cp -r /tmp/agentstory/skills/agentstory ~/.claude/skills/    # Claude Code
