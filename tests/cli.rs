@@ -652,6 +652,7 @@ fn search_covers_space_notes_and_sessions() {
         &["--json", "search", "按钮颜色", "--only", "notes"],
     )))
     .unwrap();
+    assert!(!strict.as_array().unwrap().is_empty(), "{strict}");
     assert!(
         strict
             .as_array()
@@ -691,6 +692,182 @@ fn search_covers_space_notes_and_sessions() {
     )))
     .unwrap();
     assert!(none.as_array().unwrap().is_empty(), "{none}");
+}
+
+fn seed_search_index(e: &Env, sql: &str) {
+    let idx = agentstory::index::Index::open(&e.db).unwrap();
+    // Mark this synthetic index as nonempty so --no-update won't refresh it.
+    idx.db
+        .execute(
+            "INSERT INTO files VALUES ('synthetic-index-marker', 'fixture', 1, 1)",
+            [],
+        )
+        .unwrap();
+    idx.db.execute_batch(sql).unwrap();
+}
+
+#[test]
+fn search_exact_chat_and_tool_output_precede_partial_notes() {
+    let e = env();
+    seed_search_index(
+        &e,
+        "INSERT INTO sessions(key,id,agent,file,project,title,body)
+         VALUES ('codex:fixture','fixture','codex','synthetic','/demo','Fixture','{}');
+         INSERT INTO turns(key,turn,ts,agent,speaker,text,act,out) VALUES
+         ('codex:fixture', 1, 1, 'codex', 'user', 'navyhippo safewheel', '', ''),
+         ('codex:fixture', 2, 2, 'codex', 'user', 'question', '', 'graycomet validvoice');
+         INSERT INTO notes(path,space,kind,mtime,title,text) VALUES
+         ('/demo/memory/chat.md', '/demo', 'memory', 3, 'Chat Note', 'navyhippo alone'),
+         ('/demo/memory/output.md', '/demo', 'memory', 3, 'Tool Note', 'graycomet alone'),
+         ('/demo/memory/exact.md', '/demo', 'memory', 3, 'Exact Note', 'navyhippo benchmark');",
+    );
+    for (query, matched) in [
+        ("navyhippo safewheel", "chat"),
+        ("graycomet validvoice", "output"),
+    ] {
+        let one = json(&e, &["--no-update", "search", query, "-n", "1"]);
+        let two = json(&e, &["--no-update", "search", query, "-n", "2"]);
+        assert_eq!(one, serde_json::json!([two[0]]));
+        assert_eq!(two[0]["source"], "session", "{two}");
+        assert_eq!(two[0]["matched"], matched, "{two}");
+        assert_eq!(two[1]["matched"], "partial", "{two}");
+    }
+    let sessions = json(
+        &e,
+        &[
+            "--no-update",
+            "search",
+            "graycomet validvoice",
+            "--only",
+            "sessions",
+        ],
+    );
+    assert_eq!(sessions.as_array().unwrap().len(), 1, "{sessions}");
+    assert_eq!(sessions[0]["matched"], "output", "{sessions}");
+    let chat = json(
+        &e,
+        &[
+            "--no-update",
+            "search",
+            "graycomet validvoice",
+            "--level",
+            "chat",
+        ],
+    );
+    assert_eq!(chat.as_array().unwrap().len(), 1, "{chat}");
+    assert_eq!(chat[0]["matched"], "partial", "{chat}");
+    let notes = json(
+        &e,
+        &["--no-update", "search", "navyhippo benchmark", "-n", "2"],
+    );
+    assert_eq!(notes.as_array().unwrap().len(), 1, "{notes}");
+    assert_eq!(notes[0]["matched"], "note", "{notes}");
+}
+
+#[test]
+fn search_filters_notes_before_fallback_and_limit() {
+    let e = env();
+    seed_search_index(
+        &e,
+        "INSERT INTO notes(path,space,kind,mtime,title,text) VALUES
+         ('/demo/memory/old.md', '/demo', 'memory', unixepoch('2026-11-01 00:00:00+08:00')*1000, 'Old', 'graycomet validvoice'),
+         ('/demo/memory/edge.md', '/demo', 'memory', unixepoch('2026-11-30 00:00:00+08:00')*1000, 'Out of window', 'graycomet validvoice'),
+         ('/demo/memory/recent.md', '/demo', 'memory', unixepoch('2026-11-27 00:00:00+08:00')*1000, 'In window', 'graycomet alone');",
+    );
+    let args = [
+        "--no-update",
+        "search",
+        "graycomet validvoice",
+        "--since",
+        "2026-11-27",
+        "--until",
+        "2026-11-30",
+        "--limit",
+        "1",
+    ];
+    let mixed = json(&e, &args);
+    let note_only = json(&e, &[args.as_slice(), &["--only", "notes"]].concat());
+    assert_eq!(mixed, note_only);
+    assert_eq!(mixed.as_array().unwrap().len(), 1, "{mixed}");
+    assert_eq!(mixed[0]["id"], "memory/recent.md", "{mixed}");
+    assert_eq!(mixed[0]["matched"], "partial", "{mixed}");
+    let strict = json(
+        &e,
+        &[
+            "--no-update",
+            "search",
+            "graycomet",
+            "--since",
+            "2026-11-27",
+            "--until",
+            "2026-11-30",
+            "--limit",
+            "1",
+            "--only",
+            "notes",
+        ],
+    );
+    assert_eq!(strict[0]["id"], "memory/recent.md", "{strict}");
+    assert_eq!(strict[0]["matched"], "note", "{strict}");
+
+    let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_sessions","arguments":{"query":"graycomet validvoice","since":"2026-11-27","until":"2026-11-30","limit":1}}}"#;
+    let reply: Value = serde_json::from_str(&ok(&agentstory(&e)
+        .arg("mcp")
+        .write_stdin(request)
+        .output()
+        .unwrap()))
+    .unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("memory/recent.md") && text.contains("[partial:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn search_partial_note_coverage_precedes_repetition() {
+    let e = env();
+    seed_search_index(
+        &e,
+        "INSERT INTO notes(path,space,kind,mtime,title,text) VALUES
+         ('/demo/memory/shallow.md', '/demo', 'memory', 3, 'Shallow', replace(printf('%025d',0),'0','graycomet ') || 'brightkite validvoice'),
+         ('/demo/memory/broad-once.md', '/demo', 'memory', 2, 'Broader', 'graycomet brightkite validvoice mosscrane'),
+         ('/demo/memory/broad-repeat.md', '/demo', 'memory', 1, 'Broader tie', 'graycomet graycomet brightkite validvoice mosscrane');",
+    );
+    let hits = json(
+        &e,
+        &[
+            "--no-update",
+            "search",
+            "graycomet brightkite validvoice mosscrane vacantwheel",
+            "--only",
+            "notes",
+            "-n",
+            "2",
+        ],
+    );
+    assert_eq!(hits.as_array().unwrap().len(), 2, "{hits}");
+    assert_eq!(hits[0]["id"], "memory/broad-repeat.md", "{hits}");
+    assert_eq!(hits[1]["id"], "memory/broad-once.md", "{hits}");
+}
+
+#[test]
+fn search_cjk_partial_note_quotes_matching_bigrams() {
+    let e = env();
+    seed_search_index(
+        &e,
+        "INSERT INTO notes(path,space,kind,mtime,title,text) VALUES
+         ('/demo/memory/example.md', '/demo', 'memory', 1, '发布', '远程登录后安排发布'),
+         ('/demo/memory/example.md', '/demo', 'memory', 1, '录屏', '接着抽查录屏画面');",
+    );
+    let hits = json(
+        &e,
+        &["--no-update", "search", "远程发布 画面", "--only", "notes"],
+    );
+    assert_eq!(hits.as_array().unwrap().len(), 1, "{hits}");
+    let snippet = hits[0]["snippet"].as_str().unwrap();
+    assert!(snippet.contains("part of 远程发布"), "{snippet}");
+    assert!(snippet.contains("远程登录后安排发布"), "{snippet}");
 }
 
 #[test]

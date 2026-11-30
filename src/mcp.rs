@@ -18,10 +18,11 @@ fn tools() -> Value {
             "name": "search_sessions",
             "description": "Full-text search over past conversations of every local coding agent (Claude Code, Codex, Cursor, Gemini, Qwen, OpenCode, Hermes). Returns matching turns with session ids. Works with Chinese and partial words.",
             "inputSchema": {"type": "object", "properties": {
-                "query": {"type": "string", "description": "Words to find; all must match. Quote a phrase to keep it together."},
+                "query": {"type": "string", "description": "Words to find. Exact hits match all words; partial note matches can follow. Quote a phrase to keep it together."},
                 "level": {"type": "string", "enum": ["chat", "work", "full"], "description": "chat (default): only what the person and the agent said; work: plus commands run and files written; full: plus tool output. If chat finds nothing, full is tried automatically."},
                 "agent": {"type": "string", "description": "Only this agent, e.g. claude-code, codex, cursor"},
                 "since": {"type": "string", "description": "2026-11-01, 7d, 24h, today"},
+                "until": {"type": "string", "description": "Before this time (exclusive); same formats as since"},
                 "project": {"type": "string", "description": "Substring of the working directory"},
                 "limit": {"type": "integer", "default": 8}
             }, "required": ["query"]}
@@ -81,13 +82,10 @@ fn call(idx: &Index, name: &str, args: &Value) -> Result<String> {
         "search_sessions" => {
             let q = s(args, "query").unwrap_or_default();
             let explicit = s(args, "level").is_some();
-            let (hits, used) = idx.search_auto(
-                &q,
-                &filter(args)?,
-                n(args, "limit").unwrap_or(8),
-                false,
-                explicit,
-            )?;
+            let mut f = filter(args)?;
+            f.until = s(args, "until").map(|x| parse_when(&x)).transpose()?;
+            let (hits, used) =
+                idx.search_auto(&q, &f, n(args, "limit").unwrap_or(8), false, explicit)?;
             if hits.is_empty() {
                 return Ok("No matches.".into());
             }

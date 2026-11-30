@@ -543,7 +543,7 @@ fn run() -> Result<()> {
                 println!("No matches. Try other words, a shorter term, or --all.");
             } else {
                 if hits.iter().all(|h| h.matched == "partial") {
-                    println!("(no note holds every word; closest notes, missing words named)\n");
+                    println!("(no exact note match; showing closest notes)\n");
                 }
                 for h in hits {
                     if h.source == "note" {

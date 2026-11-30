@@ -59,7 +59,7 @@ pub struct Hit {
     /// File path for notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Where the words were found: "chat" (what was said), "work" (commands, files), "output", "note".
+    /// Where the words were found: "chat", "work", "output", "note", or "partial" (note fallback).
     pub matched: String,
 }
 
@@ -340,7 +340,7 @@ impl Index {
         Ok(())
     }
 
-    fn search_notes(&self, terms: &[String], limit: usize) -> Result<Vec<Hit>> {
+    fn search_notes_exact(&self, terms: &[String], f: &Filter, limit: usize) -> Result<Vec<Hit>> {
         let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
         let short: Vec<&String> = terms.iter().filter(|t| t.chars().count() < 3).collect();
         let mut sql = format!(
@@ -366,6 +366,7 @@ impl Index {
             args.push(Box::new(format!("%{t}%")));
             args.push(Box::new(format!("%{t}%")));
         }
+        search_time_bounds(&mut sql, &mut args, "CAST(mtime AS INTEGER)", f);
         sql.push_str(" LIMIT 500");
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map(
@@ -424,9 +425,6 @@ impl Index {
             *n += 1;
             *n <= 1
         });
-        if hits.is_empty() && terms.len() > 1 {
-            hits = self.search_notes_partial(terms)?;
-        }
         hits.truncate(limit);
         Ok(hits)
     }
@@ -437,23 +435,29 @@ impl Index {
     /// terms come back, marked `matched: "partial"`, with the missing terms named in the snippet.
     /// Agents tend to check for an existing note with a long multi-word phrase; one paraphrased
     /// word used to hide the note entirely.
-    fn search_notes_partial(&self, terms: &[String]) -> Result<Vec<Hit>> {
-        let mut stmt = self.db.prepare(
-            "SELECT path, space, kind, mtime, title, text FROM notes ORDER BY path, rowid",
-        )?;
+    fn search_notes_partial(&self, terms: &[String], f: &Filter, limit: usize) -> Result<Vec<Hit>> {
+        let mut sql =
+            String::from("SELECT path, space, kind, mtime, title, text FROM notes WHERE 1=1");
+        let mut args = vec![];
+        search_time_bounds(&mut sql, &mut args, "CAST(mtime AS INTEGER)", f);
+        sql.push_str(" ORDER BY path, rowid");
+        let mut stmt = self.db.prepare(&sql)?;
         type Row = (String, String, String, Option<i64>, String, String);
         let mut files: Vec<(String, Vec<Row>)> = vec![];
         for r in stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })?
+            .query_map(
+                rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?
             .flatten()
         {
             let r: Row = r;
@@ -462,8 +466,14 @@ impl Index {
                 _ => files.push((r.0.clone(), vec![r])),
             }
         }
-        let lterms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
-        let n = lterms.len() as f64;
+        let lterms: Vec<_> = terms
+            .iter()
+            .map(|t| {
+                let lower = t.to_lowercase();
+                let bigrams = cjk_bigrams(&lower);
+                (lower, bigrams)
+            })
+            .collect();
         let mut hits = vec![];
         for (path, rows) in files {
             let mut hay = path.to_lowercase();
@@ -475,37 +485,37 @@ impl Index {
             }
             let mut cover = 0.0;
             let mut occ = 0usize;
-            let mut found: Vec<String> = vec![];
-            let mut missing: Vec<String> = vec![];
-            for (t, orig) in lterms.iter().zip(terms) {
+            let mut evidence = vec![];
+            let mut partial = vec![];
+            let mut missing = vec![];
+            for ((t, grams), orig) in lterms.iter().zip(terms) {
                 let c = hay.matches(t.as_str()).count();
                 if c > 0 {
                     cover += 1.0;
                     occ += c;
-                    found.push(orig.clone());
+                    evidence.push(t.clone());
                     continue;
                 }
-                let part = cjk_bigram_share(t, &hay);
-                cover += 0.8 * part;
-                if part > 0.0 {
-                    found.push(orig.clone());
+                let before = evidence.len();
+                evidence.extend(grams.iter().filter(|g| hay.contains(g.as_str())).cloned());
+                let matched = evidence.len() - before;
+                if matched == 0 {
+                    missing.push(orig.as_str());
                 } else {
-                    missing.push(orig.clone());
+                    cover += 0.8 * matched as f64 / grams.len() as f64;
+                    partial.push(orig.as_str());
                 }
             }
-            let share = cover / n;
+            let share = cover / lterms.len() as f64;
             if share < 0.5 {
                 continue;
             }
-            // Snippet from the chunk holding the most of the found terms.
+            // Quote the chunk with the most evidence, including matching CJK bigrams.
             let best = rows
                 .iter()
                 .max_by_key(|r| {
                     let l = r.5.to_lowercase();
-                    found
-                        .iter()
-                        .filter(|t| l.contains(&t.to_lowercase()))
-                        .count()
+                    evidence.iter().filter(|t| l.contains(t.as_str())).count()
                 })
                 .unwrap();
             let (_, space, kind, mtime, title, text) = best.clone();
@@ -513,38 +523,47 @@ impl Index {
                 .strip_prefix(&format!("{space}/"))
                 .unwrap_or(&path)
                 .to_string();
-            let note = if missing.is_empty() {
-                format!(
-                    "[partial: words spread or only in part: {}] ",
-                    terms.join(" ")
-                )
-            } else {
-                format!("[partial: missing {}] ", missing.join(" "))
-            };
-            hits.push(Hit {
-                key: path.clone(),
-                id: rel,
-                agent: format!("note:{kind}"),
-                turn: 0,
-                ts: mtime,
-                speaker: "note".into(),
-                // Below any full match; more terms covered first, then how often they appear.
-                score: share * 2.0 + (occ as f64 * 0.02).min(0.5),
-                snippet: format!("{note}{}", snippet(&text, &found, 260)),
-                project: Some(space),
-                title: Some(title),
-                source: "note".into(),
-                path: Some(path),
-                matched: "partial".into(),
-            });
+            let mut reasons = vec![];
+            if !missing.is_empty() {
+                reasons.push(format!("missing {}", missing.join(" ")));
+            }
+            if !partial.is_empty() {
+                reasons.push(format!("part of {}", partial.join(" ")));
+            }
+            if reasons.is_empty() {
+                reasons.push(format!("words spread across sections: {}", terms.join(" ")));
+            }
+            hits.push((
+                Hit {
+                    key: path.clone(),
+                    id: rel,
+                    agent: format!("note:{kind}"),
+                    turn: 0,
+                    ts: mtime,
+                    speaker: "note".into(),
+                    // Partial scores are coverage, not comparable to exact scores.
+                    score: share,
+                    snippet: format!(
+                        "[partial: {}] {}",
+                        reasons.join("; "),
+                        snippet(&text, &evidence, 260)
+                    ),
+                    project: Some(space),
+                    title: Some(title),
+                    source: "note".into(),
+                    path: Some(path),
+                    matched: "partial".into(),
+                },
+                occ,
+            ));
         }
-        hits.sort_by(|a, b| {
+        hits.sort_by(|(a, a_occ), (b, b_occ)| {
             b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.score)
+                .then(b_occ.cmp(a_occ))
                 .then(b.ts.cmp(&a.ts))
         });
-        Ok(hits)
+        Ok(hits.into_iter().take(limit).map(|(h, _)| h).collect())
     }
 
     pub fn is_empty(&self) -> Result<bool> {
@@ -637,15 +656,17 @@ impl Index {
         limit: usize,
         include_system: bool,
     ) -> Result<Vec<Hit>> {
-        let terms: Vec<String> = split_terms(query);
-        if terms.is_empty() {
-            bail!("empty query");
-        }
-        let want_notes =
-            f.source.as_deref() != Some("sessions") && f.agents.is_empty() && f.project.is_none();
-        if f.source.as_deref() == Some("notes") {
-            return self.search_notes(&terms, limit);
-        }
+        self.search_auto(query, f, limit, include_system, true)
+            .map(|(hits, _)| hits)
+    }
+
+    fn search_sessions(
+        &self,
+        terms: &[String],
+        f: &Filter,
+        limit: usize,
+        include_system: bool,
+    ) -> Result<Vec<Hit>> {
         let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
         let short: Vec<&String> = terms.iter().filter(|t| t.chars().count() < 3).collect();
         let cols = f.level.columns();
@@ -688,14 +709,7 @@ impl Index {
                 args.push(Box::new(a.clone()));
             }
         }
-        if let Some(x) = f.since {
-            sql.push_str(" AND CAST(t.ts AS INTEGER) >= ?");
-            args.push(Box::new(x));
-        }
-        if let Some(x) = f.until {
-            sql.push_str(" AND CAST(t.ts AS INTEGER) < ?");
-            args.push(Box::new(x));
-        }
+        search_time_bounds(&mut sql, &mut args, "CAST(t.ts AS INTEGER)", f);
         if let Some(p) = &f.project {
             sql.push_str(" AND s.project LIKE ?");
             args.push(Box::new(format!("%{p}%")));
@@ -753,7 +767,7 @@ impl Index {
                             .collect()
                     };
                     let (matched, snip) = if f.level == Level::Chat || in_cols(&[&lt]) {
-                        ("chat", snippet(&text, &terms, 280))
+                        ("chat", snippet(&text, terms, 280))
                     } else if f.level == Level::Work || in_cols(&[&lt, &la]) {
                         (
                             "work",
@@ -804,25 +818,12 @@ impl Index {
             *n += 1;
             *n <= 2
         });
-        if want_notes {
-            let since = f.since.unwrap_or(i64::MIN);
-            hits.extend(
-                self.search_notes(&terms, limit)?
-                    .into_iter()
-                    .filter(|h| h.ts.unwrap_or(0) >= since),
-            );
-            hits.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
         hits.truncate(limit);
         Ok(hits)
     }
 
-    /// Search at the requested level; when the level was not chosen explicitly and the light
-    /// `chat` search finds nothing, look again at `full`. Returns the level that produced the hits.
+    /// Search strictly at the requested level, trying `full` if an implicit `chat` search
+    /// shows no sessions. Partial notes can fill spare slots only after exact results.
     pub fn search_auto(
         &self,
         query: &str,
@@ -831,22 +832,57 @@ impl Index {
         include_system: bool,
         explicit: bool,
     ) -> Result<(Vec<Hit>, Level)> {
-        let hits = self.search(query, f, limit, include_system)?;
-        let sessions_found = hits.iter().any(|h| h.source == "session");
-        if explicit
-            || f.level != Level::Chat
-            || sessions_found
-            || f.source.as_deref() == Some("notes")
-        {
-            return Ok((hits, f.level));
+        let terms = split_terms(query);
+        if terms.is_empty() {
+            bail!("empty query");
         }
-        let mut deeper = f.clone();
-        deeper.level = Level::Full;
-        let more = self.search(query, &deeper, limit, include_system)?;
-        if more.iter().any(|h| h.source == "session") {
-            return Ok((more, Level::Full));
+        if limit == 0 {
+            return Ok((vec![], f.level));
         }
-        Ok((hits, f.level))
+        let only_notes = f.source.as_deref() == Some("notes");
+        let want_notes = only_notes
+            || (f.source.as_deref() != Some("sessions")
+                && f.agents.is_empty()
+                && f.project.is_none());
+        let notes = if want_notes {
+            self.search_notes_exact(&terms, f, limit)?
+        } else {
+            vec![]
+        };
+        let no_exact_notes = notes.is_empty();
+        let mut used = f.level;
+        let mut hits = if only_notes {
+            notes
+        } else {
+            let merge_exact = |mut sessions: Vec<Hit>| {
+                if !notes.is_empty() {
+                    sessions.extend(notes.iter().cloned());
+                    sessions.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    sessions.truncate(limit);
+                }
+                sessions
+            };
+            let mut hits = merge_exact(self.search_sessions(&terms, f, limit, include_system)?);
+            if !explicit && f.level == Level::Chat && !hits.iter().any(|h| h.source == "session") {
+                let mut deeper = f.clone();
+                deeper.level = Level::Full;
+                let more =
+                    merge_exact(self.search_sessions(&terms, &deeper, limit, include_system)?);
+                if more.iter().any(|h| h.source == "session") {
+                    hits = more;
+                    used = Level::Full;
+                }
+            }
+            hits
+        };
+        if want_notes && no_exact_notes && hits.len() < limit && terms.len() > 1 {
+            hits.extend(self.search_notes_partial(&terms, f, limit - hits.len())?);
+        }
+        Ok((hits, used))
     }
 
     pub fn stats(&self) -> Result<Vec<AgentStats>> {
@@ -872,6 +908,20 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
         turns: r.get(9)?,
         source: r.get(10)?,
     })
+}
+
+fn search_time_bounds(
+    sql: &mut String,
+    args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    column: &str,
+    f: &Filter,
+) {
+    for (op, bound) in [(">=", f.since), ("<", f.until)] {
+        if let Some(value) = bound {
+            sql.push_str(&format!(" AND {column} {op} ?"));
+            args.push(Box::new(value));
+        }
+    }
 }
 
 fn filter_sql(base: &str, f: &Filter, ts_col: &str) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
@@ -1044,22 +1094,15 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
 }
 
-/// Share of a CJK term's character bigrams that occur in `hay` (0 for non-CJK or short terms).
-/// "多平台发布" against "五平台自动发布" finds 平台 and 发布: 0.5.
-fn cjk_bigram_share(term: &str, hay: &str) -> f64 {
+fn cjk_bigrams(term: &str) -> Vec<String> {
     let cs: Vec<char> = term.chars().collect();
-    if cs.len() < 3 || !cs.iter().any(|&c| is_cjk(c)) {
-        return 0.0;
+    if cs.len() < 3 {
+        return vec![];
     }
-    let grams: Vec<String> = cs
-        .windows(2)
+    cs.windows(2)
         .filter(|w| w.iter().all(|&c| is_cjk(c)))
         .map(|w| w.iter().collect())
-        .collect();
-    if grams.is_empty() {
-        return 0.0;
-    }
-    grams.iter().filter(|g| hay.contains(g.as_str())).count() as f64 / grams.len() as f64
+        .collect()
 }
 
 pub fn snippet(text: &str, terms: &[String], width: usize) -> String {

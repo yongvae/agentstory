@@ -57,6 +57,7 @@ Search tells you what happened. An **agent space** is where the lessons go, as p
 | `ags hook nudge` | A `UserPromptSubmit` hook: every N human prompts, reminds the agent to write down what it learned (long chat sessions never reach a natural end). |
 
 Inside a space, `ags search` returns curated notes (memory, wiki, mistakes, journal) alongside conversation turns; `--only notes` or `--only sessions` narrows it.
+`--since` and `--until` filter notes by their modification time; the equivalent MCP search fields are `since` and `until`. For a multi-term query without an exact note match, the closest notes can fill unused result slots after exact matches. These notes are labeled `partial`.
 
 ## Supported agents
 
@@ -88,7 +89,7 @@ Installs two commands: `agentstory` and the short alias `ags`. Prebuilt archives
 
 ```sh
 agentstory index                          # first run builds the index; later runs re-read only changed files
-agentstory search rate limiter            # all words must match
+agentstory search rate limiter            # exact hits match every word
 agentstory search "两个词" --agent codex --since 7d
 agentstory sessions --since today         # newest first
 agentstory sessions --grep deploy -p myrepo

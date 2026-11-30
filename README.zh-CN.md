@@ -118,6 +118,8 @@ wiki/  mistakes/  journal/
 
 不写 `--level` 时先按 `chat` 搜。对话里搜不到，会自动升到 `full` 再搜一遍，并注明结果来自命令和输出。每条结果都会标出是在哪一层搜到的。MCP 的 `search_sessions` 也支持 `level` 参数。
 
+`--since` 和 `--until` 按笔记的修改时间过滤，MCP 的对应字段是 `since` 和 `until`。多词查询没有精确笔记命中时，相关笔记可以补在精确结果后面的空位，并标为 `partial`。
+
 如果只需要对话，可以在配置里写 `[index] store_output = false`，不存工具输出，索引会小一些。
 
 ## 能起到什么作用
