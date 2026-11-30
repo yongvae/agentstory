@@ -644,6 +644,53 @@ fn search_covers_space_notes_and_sessions() {
             .all(|h| h["source"] == "note")
     );
     assert_eq!(notes[0]["agent"], "note:mistakes");
+
+    // One paraphrased word no longer hides the note: closest notes come back as partial.
+    let strict: Value = serde_json::from_str(&ok(&run_in(
+        &e,
+        &sp,
+        &["--json", "search", "按钮颜色", "--only", "notes"],
+    )))
+    .unwrap();
+    assert!(
+        strict
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["matched"] == "note")
+    );
+    let partial: Value = serde_json::from_str(&ok(&run_in(
+        &e,
+        &sp,
+        &[
+            "--json",
+            "search",
+            "按钮颜色 截图 不存在的词语",
+            "--only",
+            "notes",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(partial[0]["matched"], "partial", "{partial}");
+    assert!(
+        partial[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("不存在的词语")
+    );
+    let none: Value = serde_json::from_str(&ok(&run_in(
+        &e,
+        &sp,
+        &[
+            "--json",
+            "search",
+            "完全无关 另一个词 第三个",
+            "--only",
+            "notes",
+        ],
+    )))
+    .unwrap();
+    assert!(none.as_array().unwrap().is_empty(), "{none}");
 }
 
 #[test]

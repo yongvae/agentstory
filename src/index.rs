@@ -424,7 +424,126 @@ impl Index {
             *n += 1;
             *n <= 1
         });
+        if hits.is_empty() && terms.len() > 1 {
+            hits = self.search_notes_partial(terms)?;
+        }
         hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Fallback when no note holds every term: score each file by how many of the terms it
+    /// holds anywhere (title, file name or any chunk), with a CJK term of 3+ characters that is
+    /// not found whole counting in part by its character bigrams. Files holding at least half the
+    /// terms come back, marked `matched: "partial"`, with the missing terms named in the snippet.
+    /// Agents tend to check for an existing note with a long multi-word phrase; one paraphrased
+    /// word used to hide the note entirely.
+    fn search_notes_partial(&self, terms: &[String]) -> Result<Vec<Hit>> {
+        let mut stmt = self.db.prepare(
+            "SELECT path, space, kind, mtime, title, text FROM notes ORDER BY path, rowid",
+        )?;
+        type Row = (String, String, String, Option<i64>, String, String);
+        let mut files: Vec<(String, Vec<Row>)> = vec![];
+        for r in stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .flatten()
+        {
+            let r: Row = r;
+            match files.last_mut() {
+                Some((p, rows)) if *p == r.0 => rows.push(r),
+                _ => files.push((r.0.clone(), vec![r])),
+            }
+        }
+        let lterms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+        let n = lterms.len() as f64;
+        let mut hits = vec![];
+        for (path, rows) in files {
+            let mut hay = path.to_lowercase();
+            for r in &rows {
+                hay.push('\n');
+                hay.push_str(&r.4.to_lowercase());
+                hay.push('\n');
+                hay.push_str(&r.5.to_lowercase());
+            }
+            let mut cover = 0.0;
+            let mut occ = 0usize;
+            let mut found: Vec<String> = vec![];
+            let mut missing: Vec<String> = vec![];
+            for (t, orig) in lterms.iter().zip(terms) {
+                let c = hay.matches(t.as_str()).count();
+                if c > 0 {
+                    cover += 1.0;
+                    occ += c;
+                    found.push(orig.clone());
+                    continue;
+                }
+                let part = cjk_bigram_share(t, &hay);
+                cover += 0.8 * part;
+                if part > 0.0 {
+                    found.push(orig.clone());
+                } else {
+                    missing.push(orig.clone());
+                }
+            }
+            let share = cover / n;
+            if share < 0.5 {
+                continue;
+            }
+            // Snippet from the chunk holding the most of the found terms.
+            let best = rows
+                .iter()
+                .max_by_key(|r| {
+                    let l = r.5.to_lowercase();
+                    found
+                        .iter()
+                        .filter(|t| l.contains(&t.to_lowercase()))
+                        .count()
+                })
+                .unwrap();
+            let (_, space, kind, mtime, title, text) = best.clone();
+            let rel = path
+                .strip_prefix(&format!("{space}/"))
+                .unwrap_or(&path)
+                .to_string();
+            let note = if missing.is_empty() {
+                format!(
+                    "[partial: words spread or only in part: {}] ",
+                    terms.join(" ")
+                )
+            } else {
+                format!("[partial: missing {}] ", missing.join(" "))
+            };
+            hits.push(Hit {
+                key: path.clone(),
+                id: rel,
+                agent: format!("note:{kind}"),
+                turn: 0,
+                ts: mtime,
+                speaker: "note".into(),
+                // Below any full match; more terms covered first, then how often they appear.
+                score: share * 2.0 + (occ as f64 * 0.02).min(0.5),
+                snippet: format!("{note}{}", snippet(&text, &found, 260)),
+                project: Some(space),
+                title: Some(title),
+                source: "note".into(),
+                path: Some(path),
+                matched: "partial".into(),
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.ts.cmp(&a.ts))
+        });
         Ok(hits)
     }
 
@@ -919,6 +1038,28 @@ pub fn split_terms(q: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
+}
+
+/// Share of a CJK term's character bigrams that occur in `hay` (0 for non-CJK or short terms).
+/// "多平台发布" against "五平台自动发布" finds 平台 and 发布: 0.5.
+fn cjk_bigram_share(term: &str, hay: &str) -> f64 {
+    let cs: Vec<char> = term.chars().collect();
+    if cs.len() < 3 || !cs.iter().any(|&c| is_cjk(c)) {
+        return 0.0;
+    }
+    let grams: Vec<String> = cs
+        .windows(2)
+        .filter(|w| w.iter().all(|&c| is_cjk(c)))
+        .map(|w| w.iter().collect())
+        .collect();
+    if grams.is_empty() {
+        return 0.0;
+    }
+    grams.iter().filter(|g| hay.contains(g.as_str())).count() as f64 / grams.len() as f64
 }
 
 pub fn snippet(text: &str, terms: &[String], width: usize) -> String {
